@@ -1,0 +1,13 @@
+services:
+  db:
+    image: postgres:17.0-alpine3.20
+    container_name: my_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mydb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db_tests/customers.sql:/docker-entrypoint-initdb.d/init.sql:ro
