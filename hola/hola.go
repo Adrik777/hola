@@ -12,6 +12,14 @@ import (
 	"time"
 )
 
+/*
+	No se si pued haber problemas en un futuro si se registra
+	Primero algo como un DTO
+	A su vez, estaria bien tener compatibilidad para update y insert con structs
+	A su vez, todavia no existe delete
+	A su vez chance estaria bien query row?
+*/
+
 type HolaModel interface {
 	TableName() string
 }
@@ -50,6 +58,38 @@ func RegisterDB(db *sql.DB) error {
 	return nil
 }
 
+func getTableNamesFromDb(tableName string) (TableType, error) { //Terminar esto
+	if holaDb == nil {
+		return nil, ErrorDbNotInitialized
+	}
+	rows, err := holaDb.Query(`
+						SELECT column_name
+						FROM information_schema.columns
+						WHERE table_name = $1
+	`, tableName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result = make(TableType)
+	for rows.Next() {
+		var columnName string
+		err := rows.Scan(&columnName)
+		if err != nil {
+			return nil, err
+		}
+		result[columnName] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(result) == 0 {
+		return nil, fmt.Errorf("%w table name %s, does not exists in database", ErrorRegister, tableName)
+	}
+
+	return result, nil
+}
 func getColumnNamesFromDb(tableName string) (TableType, error) {
 	if holaDb == nil {
 		return nil, ErrorDbNotInitialized
@@ -84,6 +124,9 @@ func getColumnNamesFromDb(tableName string) (TableType, error) {
 }
 
 func RegisterModel(tables ...HolaModel) error { //Check on sql if everything is correct
+	if holaDb == nil {
+		return ErrorDbNotInitialized
+	}
 	for _, table := range tables {
 		t := reflect.TypeOf(table)
 		tableName := table.TableName()
@@ -94,14 +137,14 @@ func RegisterModel(tables ...HolaModel) error { //Check on sql if everything is 
 		if t.NumField() == 0 {
 			return fmt.Errorf(`%w model %s cant have 0 atributes`, ErrorRegister, t.Name())
 		}
-		if _, ok := holaTables[tableName]; ok {
+		if _, ok := holaTables[tableName]; ok { // esto causa problemas si se registra primero un DTO
 			for i := range t.NumField() {
 				val, ok := t.Field(i).Tag.Lookup("hola")
 				if !ok {
 					continue
 				}
 				if _, ok = holaTables[tableName][val]; !ok {
-					return fmt.Errorf(`%w column name %s not found in table %s %v`, ErrorRegister, val, t.Name(), holaTables[tableName])
+					return fmt.Errorf(`%w column "%s" not found in table "%s" %v`, ErrorRegister, val, tableName, holaTables[tableName])
 				}
 			}
 
@@ -141,20 +184,20 @@ func RegisterModel(tables ...HolaModel) error { //Check on sql if everything is 
 
 var QueryPool = sync.Pool{
 	New: func() any {
-		return &HolaQueryBuilder{
+		return &SQLSentence{
 			Builder: strings.Builder{},
 			Args:    []interface{}{},
 		}
 	},
 }
 
-type HolaQueryBuilder struct {
+type SQLSentence struct {
 	Builder strings.Builder
 	Args    []interface{}
 	Error   error
 }
 
-func resetHolaQuery(h *HolaQueryBuilder) {
+func resetHolaQuery(h *SQLSentence) {
 	h.Builder.Reset()
 	h.Args = h.Args[:0]
 	h.Error = nil
@@ -162,7 +205,7 @@ func resetHolaQuery(h *HolaQueryBuilder) {
 	QueryPool.Put(h)
 }
 
-func getOrderOfColumns(table HolaModel, valuesColums map[string]interface{}) ([]string, error) {
+func getOrderOfColumns(table HolaModel, valuesColums map[string]interface{}, ommitId bool) ([]string, error) {
 	tableName := table.TableName()
 	cols, ok := holaTables[tableName]
 	if !ok {
@@ -170,28 +213,32 @@ func getOrderOfColumns(table HolaModel, valuesColums map[string]interface{}) ([]
 	}
 
 	var result []string
+	if _, ok := cols["id"]; ok && !ommitId {
+		result = append(result, "id")
+	}
 	for key := range valuesColums {
 		if _, ok := cols[key]; !ok {
-
-			return nil, fmt.Errorf("%w column name %s does not exist in %v", ErrorRegister, key, holaTables[tableName])
+			return nil, fmt.Errorf(`%w column "%s" does not exist in table "%s"%v`, ErrorRegister, key, tableName, holaTables[tableName])
 		}
-		if key != "id" {
-			result = append(result, key)
+		if key == "id" {
+			continue
 		}
+		result = append(result, key)
 	}
 
 	return result, nil
 }
 
 // ** QUERIES ** //
-func Insert(table HolaModel, valuesToInsert []map[string]interface{}) *HolaQueryBuilder { //<- Array of interface?
-	hola := QueryPool.Get().(*HolaQueryBuilder)
+func Insert(table HolaModel, valuesToInsert []map[string]interface{}) *SQLSentence { //<- Array of interface?
+	hola := QueryPool.Get().(*SQLSentence)
 	if len(valuesToInsert) == 0 {
 		err := fmt.Errorf("%w empty values", ErrorInsert)
 		hola.Error = err
 		return hola
 	}
-	colums, err := getOrderOfColumns(table, valuesToInsert[0])
+	ommitId := true
+	colums, err := getOrderOfColumns(table, valuesToInsert[0], ommitId)
 	if err != nil {
 		hola.Error = err
 		return hola
@@ -241,14 +288,14 @@ func Insert(table HolaModel, valuesToInsert []map[string]interface{}) *HolaQuery
 	return hola
 }
 
-func Select(table HolaModel) *HolaQueryBuilder {
-	hola := QueryPool.Get().(*HolaQueryBuilder)
+func Select(table HolaModel) *SQLSentence {
+	hola := QueryPool.Get().(*SQLSentence)
 	hola.Builder.WriteString("SELECT * FROM ")
 	hola.Builder.WriteString(table.TableName())
 	return hola
 }
 
-func (h *HolaQueryBuilder) Add(clasue string, args ...interface{}) *HolaQueryBuilder {
+func (h *SQLSentence) Add(clasue string, args ...interface{}) *SQLSentence {
 	h.Builder.WriteString(" ")
 	h.Builder.WriteString(clasue)
 
@@ -256,79 +303,90 @@ func (h *HolaQueryBuilder) Add(clasue string, args ...interface{}) *HolaQueryBui
 	return h
 }
 
-func Update(table HolaModel, valuesToUpdate []map[string]interface{}) *HolaQueryBuilder {
-	hola := QueryPool.Get().(*HolaQueryBuilder)
+func postgresCast(v interface{}) string {
+	switch v.(type) {
+	case int, int8, int16, int32, int64:
+		return "::int"
+	case uint, uint8, uint16, uint32, uint64:
+		return "::int"
+	case float32, float64:
+		return "::float8"
+	case string:
+		return "::text"
+	case bool:
+		return "::boolean"
+	default:
+		return "::text" // por default tratamos como text
+	}
+}
+
+func Update(table HolaModel, valuesToUpdate []map[string]interface{}) *SQLSentence {
+	hola := QueryPool.Get().(*SQLSentence)
 	if len(valuesToUpdate) == 0 {
 		err := fmt.Errorf("%w empty values", ErrorUpdate)
 		hola.Error = err
 		return hola
 	}
-	orderOfColums, err := getOrderOfColumns(table, valuesToUpdate[0])
+	ommitId := false
+	orderOfColums, err := getOrderOfColumns(table, valuesToUpdate[0], ommitId)
 	if err != nil {
 		hola.Error = err
 		return hola
 	}
 	hola.Builder.WriteString("UPDATE ")
 	hola.Builder.WriteString(table.TableName())
-	hola.Builder.WriteString(" SET ")
-
+	hola.Builder.WriteString(" AS a SET ")
+	first := true
+	for _, columnName := range orderOfColums {
+		if columnName == "id" {
+			continue
+		}
+		if !first {
+			hola.Builder.WriteString(", ")
+		}
+		hola.Builder.WriteString(columnName)
+		hola.Builder.WriteString(" = b.")
+		hola.Builder.WriteString(columnName)
+		first = false
+	}
+	hola.Builder.WriteString(" FROM (VALUES ")
 	var args []interface{}
-	var argIndexIds []int
-	var seenIdToUpdate = make(map[interface{}]int)
-	var argIndex int = 0
-	for i, val := range orderOfColums {
+	var index int = 1
+	for i, row := range valuesToUpdate {
 		if i > 0 {
 			hola.Builder.WriteString(", ")
 		}
-		hola.Builder.WriteString(val)
-		hola.Builder.WriteString(" = CASE id ")
-		for j := range valuesToUpdate {
-			arg, ok := valuesToUpdate[j][val]
+		hola.Builder.WriteString("(")
+		for j, columnName := range orderOfColums {
+			val, ok := row[columnName]
 			if !ok {
 				continue
 			}
-			idToUpdate, ok := valuesToUpdate[j]["id"]
-			if !ok {
-				err := fmt.Errorf("%w MISSING ID, %v[%d]", ErrorUpdate, valuesToUpdate[j], j)
-				hola.Error = err
-				return hola
+			if j > 0 {
+				hola.Builder.WriteString(", ")
 			}
-			hola.Builder.WriteString("WHEN $")
-			idPlaceHolder, ok := seenIdToUpdate[idToUpdate]
-			if !ok {
-				argIndex++
-				seenIdToUpdate[idToUpdate] = argIndex
-				hola.Builder.WriteString(strconv.Itoa(argIndex))
-
-				argIndexIds = append(argIndexIds, argIndex)
-				args = append(args, idToUpdate)
-			} else {
-				hola.Builder.WriteString(strconv.Itoa(idPlaceHolder))
-			}
-			argIndex++
-			hola.Builder.WriteString(" THEN $")
-			hola.Builder.WriteString(strconv.Itoa(argIndex))
-			hola.Builder.WriteString(" ")
-
-			args = append(args, arg)
+			args = append(args, val)
+			hola.Builder.WriteString("$")
+			hola.Builder.WriteString(strconv.Itoa(index))
+			hola.Builder.WriteString(postgresCast(val))
+			index++
 		}
-		hola.Builder.WriteString("END")
+		hola.Builder.WriteString(")")
 	}
-	hola.Builder.WriteString(" WHERE id IN (")
-	for i, v := range argIndexIds {
+	hola.Builder.WriteString(") AS b(")
+	for i, columnName := range orderOfColums {
 		if i > 0 {
-			hola.Builder.WriteString(",")
+			hola.Builder.WriteString(", ")
 		}
-		hola.Builder.WriteString("$")
-		hola.Builder.WriteString(strconv.Itoa(v))
+		hola.Builder.WriteString(columnName)
 	}
-	hola.Builder.WriteString(")")
+	hola.Builder.WriteString(") WHERE a.id = b.id")
 	hola.Args = args
 	return hola
 }
 
 // ** DB Interaction ** //
-func Execute(ctx context.Context, h *HolaQueryBuilder) (sql.Result, error) {
+func Execute(h *SQLSentence, ctx context.Context) (sql.Result, error) {
 	defer resetHolaQuery(h)
 	if h.Error != nil {
 		return nil, h.Error
@@ -341,7 +399,7 @@ func Execute(ctx context.Context, h *HolaQueryBuilder) (sql.Result, error) {
 	return holaDb.ExecContext(ctx, h.Builder.String(), h.Args...)
 }
 
-func Query[T any](ctx context.Context, h *HolaQueryBuilder, mapper func(*sql.Rows) ([]T, error)) ([]T, error) {
+func Query[T any](h *SQLSentence, ctx context.Context, mapper func(*sql.Rows) ([]T, error)) ([]T, error) {
 	defer resetHolaQuery(h)
 	if h.Error != nil {
 		return nil, h.Error
