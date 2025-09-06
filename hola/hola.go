@@ -1,7 +1,6 @@
 package hola
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,16 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
-
-/*
-	No se si pued haber problemas en un futuro si se registra
-	Primero algo como un DTO
-	A su vez, estaria bien tener compatibilidad para update y insert con structs
-	A su vez, todavia no existe delete
-	A su vez chance estaria bien query row?
-*/
 
 type HolaModel interface {
 	TableName() string
@@ -45,56 +35,14 @@ func (h TableType) String() string {
 }
 
 var (
-	holaDb     *sql.DB
 	holaTables = make(map[string]TableType)
 )
 
-func RegisterDB(db *sql.DB) error {
+func getColumnNamesFromDb(db *sql.DB, tableName string) (TableType, error) {
 	if db == nil {
-		return ErrorDbNotInitialized
-	}
-
-	holaDb = db
-	return nil
-}
-
-func getTableNamesFromDb(tableName string) (TableType, error) { //Terminar esto
-	if holaDb == nil {
 		return nil, ErrorDbNotInitialized
 	}
-	rows, err := holaDb.Query(`
-						SELECT column_name
-						FROM information_schema.columns
-						WHERE table_name = $1
-	`, tableName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var result = make(TableType)
-	for rows.Next() {
-		var columnName string
-		err := rows.Scan(&columnName)
-		if err != nil {
-			return nil, err
-		}
-		result[columnName] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(result) == 0 {
-		return nil, fmt.Errorf("%w table name %s, does not exists in database", ErrorRegister, tableName)
-	}
-
-	return result, nil
-}
-func getColumnNamesFromDb(tableName string) (TableType, error) {
-	if holaDb == nil {
-		return nil, ErrorDbNotInitialized
-	}
-	rows, err := holaDb.Query(`
+	rows, err := db.Query(`
 						SELECT column_name
 						FROM information_schema.columns
 						WHERE table_name = $1
@@ -123,8 +71,8 @@ func getColumnNamesFromDb(tableName string) (TableType, error) {
 	return result, nil
 }
 
-func RegisterModel(tables ...HolaModel) error { //Check on sql if everything is correct
-	if holaDb == nil {
+func RegisterModel(db *sql.DB, tables ...HolaModel) error { //Check on sql if everything is correct
+	if db == nil {
 		return ErrorDbNotInitialized
 	}
 	for _, table := range tables {
@@ -152,7 +100,7 @@ func RegisterModel(tables ...HolaModel) error { //Check on sql if everything is 
 		}
 
 		holaTables[tableName] = make(map[string]bool)
-		dbColums, err := getColumnNamesFromDb(tableName)
+		dbColums, err := getColumnNamesFromDb(db, tableName)
 		if err != nil {
 			return err
 		}
@@ -186,21 +134,16 @@ var QueryPool = sync.Pool{
 	New: func() any {
 		return &SQLSentence{
 			Builder: strings.Builder{},
-			Args:    []interface{}{},
 		}
 	},
 }
 
 type SQLSentence struct {
 	Builder strings.Builder
-	Args    []interface{}
-	Error   error
 }
 
 func resetHolaQuery(h *SQLSentence) {
 	h.Builder.Reset()
-	h.Args = h.Args[:0]
-	h.Error = nil
 
 	QueryPool.Put(h)
 }
@@ -230,18 +173,17 @@ func getOrderOfColumns(table HolaModel, valuesColums map[string]interface{}, omm
 }
 
 // ** QUERIES ** //
-func Insert(table HolaModel, valuesToInsert []map[string]interface{}) *SQLSentence { //<- Array of interface?
+func Insert(table HolaModel, valuesToInsert []map[string]interface{}) (string, []interface{}, error) { //<- Array of interface?
 	hola := QueryPool.Get().(*SQLSentence)
+	defer resetHolaQuery(hola)
 	if len(valuesToInsert) == 0 {
 		err := fmt.Errorf("%w empty values", ErrorInsert)
-		hola.Error = err
-		return hola
+		return "", nil, err
 	}
 	ommitId := true
 	colums, err := getOrderOfColumns(table, valuesToInsert[0], ommitId)
 	if err != nil {
-		hola.Error = err
-		return hola
+		return "", nil, err
 	}
 
 	hola.Builder.WriteString(`INSERT INTO `)
@@ -284,23 +226,7 @@ func Insert(table HolaModel, valuesToInsert []map[string]interface{}) *SQLSenten
 			}
 		}
 	}
-	hola.Args = args
-	return hola
-}
-
-func Select(table HolaModel) *SQLSentence {
-	hola := QueryPool.Get().(*SQLSentence)
-	hola.Builder.WriteString("SELECT * FROM ")
-	hola.Builder.WriteString(table.TableName())
-	return hola
-}
-
-func (h *SQLSentence) Add(clasue string, args ...interface{}) *SQLSentence {
-	h.Builder.WriteString(" ")
-	h.Builder.WriteString(clasue)
-
-	h.Args = append(h.Args, args...)
-	return h
+	return hola.Builder.String(), args, nil
 }
 
 func postgresCast(v interface{}) string {
@@ -320,18 +246,17 @@ func postgresCast(v interface{}) string {
 	}
 }
 
-func Update(table HolaModel, valuesToUpdate []map[string]interface{}) *SQLSentence {
+func Update(table HolaModel, valuesToUpdate []map[string]interface{}) (string, []interface{}, error) {
 	hola := QueryPool.Get().(*SQLSentence)
+	defer resetHolaQuery(hola)
 	if len(valuesToUpdate) == 0 {
 		err := fmt.Errorf("%w empty values", ErrorUpdate)
-		hola.Error = err
-		return hola
+		return "", nil, err
 	}
 	ommitId := false
 	orderOfColums, err := getOrderOfColumns(table, valuesToUpdate[0], ommitId)
 	if err != nil {
-		hola.Error = err
-		return hola
+		return "", nil, err
 	}
 	hola.Builder.WriteString("UPDATE ")
 	hola.Builder.WriteString(table.TableName())
@@ -381,40 +306,5 @@ func Update(table HolaModel, valuesToUpdate []map[string]interface{}) *SQLSenten
 		hola.Builder.WriteString(columnName)
 	}
 	hola.Builder.WriteString(") WHERE a.id = b.id")
-	hola.Args = args
-	return hola
-}
-
-// ** DB Interaction ** //
-func Execute(h *SQLSentence, ctx context.Context) (sql.Result, error) {
-	defer resetHolaQuery(h)
-	if h.Error != nil {
-		return nil, h.Error
-	}
-	if holaDb == nil {
-		return nil, ErrorDbNotInitialized
-	}
-	ctx, cancelfunc := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelfunc()
-	return holaDb.ExecContext(ctx, h.Builder.String(), h.Args...)
-}
-
-func Query[T any](h *SQLSentence, ctx context.Context, mapper func(*sql.Rows) ([]T, error)) ([]T, error) {
-	defer resetHolaQuery(h)
-	if h.Error != nil {
-		return nil, h.Error
-	}
-	if holaDb == nil {
-		return nil, ErrorDbNotInitialized
-	}
-	ctx, cancelfunc := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelfunc()
-
-	row, err := holaDb.QueryContext(ctx, h.Builder.String(), h.Args...)
-	if err != nil {
-		return nil, err
-	}
-	defer row.Close()
-
-	return mapper(row)
+	return hola.Builder.String(), args, nil
 }
